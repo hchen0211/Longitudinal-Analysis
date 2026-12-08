@@ -1,0 +1,323 @@
+---
+title: "P8157 Final Project: Air Quality and Asthma ED Visits in California"
+author: "Haohua Chen"
+output:
+  pdf_document:
+    latex_engine: xelatex
+---
+
+```{r setup, message = FALSE, warning = FALSE}
+library(tidyverse)
+library(nlme)
+library(geepack)
+```
+
+
+# Data
+
+```{r data, message = FALSE}
+# asthma ED visits: total population, all ages, one row per county-year
+asthma = read_csv("data/asthma_ed_county.csv",
+                  locale = locale(encoding = "windows-1252")) |>
+  filter(STRATA == "Total population",
+         `AGE GROUP` == "All ages",
+         COUNTY != "California") |>
+  transmute(county = COUNTY,
+            year   = as.integer(YEAR),
+            visits = parse_number(as.character(`NUMBER OF ED VISITS`)),
+            rate   = as.numeric(`AGE-ADJUSTED ED VISIT RATE`)) |>
+  filter(year >= 2016)   # ICD-9 to ICD-10 change in late 2015
+
+# EPA annual AQI summary, California counties
+aqi = map_dfr(2016:2023, \(y) read_csv(paste0("data/annual_aqi_by_county_", y, ".csv"))) |>
+  filter(State == "California") |>
+  transmute(county     = County,
+            year       = as.integer(Year),
+            days_aqi   = `Days with AQI`,
+            days_usg   = `Unhealthy for Sensitive Groups Days` + `Unhealthy Days` +
+                         `Very Unhealthy Days` + `Hazardous Days`,
+            pct_usg    = 100 * days_usg / days_aqi,  
+            median_aqi = `Median AQI`)
+
+# analysis data: county-years with both outcome and exposure
+dat = asthma |>
+  inner_join(aqi, by = c("county", "year")) |>
+  filter(!is.na(rate)) |>
+  mutate(log_rate = log(rate),
+         year_f   = factor(year),
+         covid    = as.integer(year %in% 2020:2021)) |>
+  group_by(county) |>
+  mutate(pct_usg_mean = mean(pct_usg),            # county's usual level (between)
+         pct_usg_dev  = pct_usg - pct_usg_mean) |> # this year vs usual (within)
+  ungroup() |>
+  arrange(county, year)
+
+dim(dat)
+n_distinct(dat$county)
+```
+
+```{r}
+summary(dat)                                       
+dat |> count(county) |> filter(n < 8)              
+dat |> filter(days_aqi < 300) |> select(county, year, days_aqi)  
+setdiff(unique(asthma$county), unique(dat$county)) 
+```
+
+
+# EDA
+
+```{r table1}
+# descriptive statistics by year
+summ = function(d) d |> summarise(
+  Counties = n_distinct(county),
+  `ED visits, total` = format(sum(visits), big.mark = ","),
+  `Rate per 10,000, mean (SD)` = sprintf("%.1f (%.1f)", mean(rate), sd(rate)),
+  `% days AQI > 100, median (IQR)` = sprintf("%.1f (%.1f, %.1f)", median(pct_usg),
+                                             quantile(pct_usg, 0.25), quantile(pct_usg, 0.75)),
+  `Median AQI, mean (SD)` = sprintf("%.1f (%.1f)", mean(median_aqi), sd(median_aqi)))
+
+table1 = bind_rows(dat |> group_by(Year = as.character(year)) |> summ(),
+                   dat |> summ() |> mutate(Year = "Overall"))
+
+table1 |> knitr::kable(
+  caption = "Characteristics of the analysis sample by year (53 California counties, 2016-2023)")
+```
+
+
+```{r spaghetti, fig.cap = "Log age-adjusted asthma ED visit rate by county, 2016-2023. Grey: individual counties; black: mean across counties; colored: selected metropolitan counties."}
+highlight = c("Los Angeles", "San Diego", "Santa Barbara", "San Francisco")
+
+dat |>
+  ggplot(aes(x = year, y = log_rate, group = county)) +
+  geom_line(alpha = 0.15, linewidth = 0.3) +
+  geom_line(data = filter(dat, county %in% highlight),
+            aes(color = county), linewidth = 0.9) +
+  stat_summary(aes(group = 1), fun = mean, geom = "line",
+               color = "black", linewidth = 1.5) +
+  scale_x_continuous(breaks = 2016:2023) +
+  labs(x = "Year", y = "Log age-adjusted asthma ED visit rate",
+       color = "County") +
+  theme_bw()
+
+```
+
+
+```{r exposure-box, fig.cap = "Percentage of monitored days with AQI > 100 by year, across counties."}
+dat |>
+  ggplot(aes(x = year_f, y = pct_usg)) +
+  geom_boxplot() +
+  labs(x = "Year", y = "% of monitored days with AQI > 100") +
+  theme_bw()
+```
+
+
+```{r scatter, fig.cap = "Log age-adjusted asthma ED visit rate against the percentage of monitored days with AQI > 100, by year. Each point is one county-year."}
+dat |>
+  ggplot(aes(x = pct_usg, y = log_rate, color = year_f)) +
+  geom_point(alpha = 0.6) +
+  labs(x = "% of monitored days with AQI > 100",
+       y = "Log age-adjusted asthma ED visit rate",
+       color = "Year") +
+  theme_bw()
+```
+
+
+```{r corr}
+wide = dat |>
+  select(county, year, log_rate) |>
+  pivot_wider(names_from = year, values_from = log_rate)
+
+cor(wide[, -1], use = "pairwise.complete.obs") |>
+  round(2) |>
+  knitr::kable(caption = "Correlation of log asthma ED visit rates between years")
+```
+
+# Correlation Structure Selection:
+
+```{r models}
+dat = dat |> mutate(time = year - 2016)  
+
+# same mean model for every structure
+f = log_rate ~ pct_usg_mean + pct_usg_dev + year_f
+
+fit_ind    = gls(f, data = dat, method = "REML")
+fit_ri     = lme(f, random = ~ 1 | county, data = dat, method = "REML")
+fit_rs     = lme(f, random = ~ time | county, data = dat, method = "REML")
+fit_ar1    = lme(f, random = ~ 1 | county,
+                 correlation = corAR1(form = ~ year | county),
+                 data = dat, method = "REML")
+fit_rs_ar1 = lme(f, random = ~ time | county,
+                 correlation = corAR1(form = ~ year | county),
+                 data = dat, method = "REML",
+                 control = lmeControl(opt = "optim"))   
+fit_het    = lme(f, random = ~ 1 | county,
+                 weights = varIdent(form = ~ 1 | year_f),
+                 data = dat, method = "REML")
+
+models = list("Independence (OLS)"                 = fit_ind,
+              "Random intercept"                   = fit_ri,
+              "Random intercept + slope"           = fit_rs,
+              "Random intercept + AR(1)"           = fit_ar1,
+              "Random intercept + slope + AR(1)"   = fit_rs_ar1,
+              "Random intercept, variance by year" = fit_het)
+
+tibble(Model  = names(models),
+       df     = sapply(models, \(m) attr(logLik(m), "df")),
+       logLik = sapply(models, \(m) as.numeric(logLik(m))),
+       AIC    = sapply(models, AIC),
+       BIC    = sapply(models, BIC)) |>
+  mutate(dAIC = AIC - min(AIC)) |>
+  arrange(AIC) |>
+  knitr::kable(digits = 1,
+    caption = "Comparison of covariance structures (same mean model, REML)")
+```
+
+# Main Model: Random Intercept + AR(1)
+
+```{r}
+summary(fit_ar1)
+intervals(fit_ar1, which = "fixed")
+```
+
+```{r table3}
+# fixed effects on the % change scale
+ci = intervals(fit_ar1, which = "fixed")$fixed
+pv = summary(fit_ar1)$tTable[, "p-value"]
+
+fixed_rows = tibble(term = rownames(ci), est = ci[, "est."], lo = ci[, "lower"],
+                    hi = ci[, "upper"], p = pv[rownames(ci)]) |>
+  filter(term != "(Intercept)") |>
+  mutate(scale = if_else(str_detect(term, "pct_usg"), 10, 1),   # exposure: per 10 points
+         Parameter = case_when(
+           term == "pct_usg_mean" ~ "Between-county: county mean % days AQI > 100 (per 10 points)",
+           term == "pct_usg_dev"  ~ "Within-county: deviation from county mean (per 10 points)",
+           TRUE ~ paste("Year", str_remove(term, "year_f"), "vs 2016")),
+         Estimate = sprintf("%.1f%% (%.1f, %.1f)", 100 * (exp(scale * est) - 1),
+                            100 * (exp(scale * lo) - 1), 100 * (exp(scale * hi) - 1)),
+         `p-value` = if_else(p < 0.001, "<0.001", sprintf("%.3f", p))) |>
+  select(Parameter, Estimate, `p-value`)
+
+vc  = as.numeric(VarCorr(fit_ar1)[, "StdDev"])
+phi = coef(fit_ar1$modelStruct$corStruct, unconstrained = FALSE)
+
+var_rows = tibble(Parameter = c("SD of county random intercepts (log scale)",
+                                "Residual SD (log scale)",
+                                "AR(1) correlation between adjacent years"),
+                  Estimate  = sprintf("%.3f", c(vc[1], vc[2], phi)),
+                  `p-value` = "")
+
+bind_rows(fixed_rows, var_rows) |>
+  knitr::kable(caption = "Random intercept + AR(1) model: % change in asthma ED visit rate (95% CI) and variance components")
+```
+
+
+# GEE
+
+```{r gee}
+# same mean model as the LMM; robust (sandwich) SE
+dat_gee = dat |> mutate(county_id = factor(county)) |> arrange(county_id, year)
+
+gee_ind  = geeglm(f, id = county_id, waves = time, data = dat_gee, corstr = "independence")
+gee_exch = geeglm(f, id = county_id, waves = time, data = dat_gee, corstr = "exchangeable")
+gee_ar1  = geeglm(f, id = county_id, waves = time, data = dat_gee, corstr = "ar1")
+
+QIC(gee_ind, gee_exch, gee_ar1)
+```
+
+```{r table4}
+# compare exposure effects: naive OLS vs LMM vs GEE
+fit_ols = lm(f, data = dat)
+
+get_coef = function(est, se, term, name) tibble(Model = name, term = term, est = est, se = se)
+
+ols = summary(fit_ols)$coefficients
+lmm = summary(fit_ar1)$tTable
+gee = function(m, name) {
+  cf = summary(m)$coefficients
+  get_coef(cf[, "Estimate"], cf[, "Std.err"], rownames(cf), name)
+}
+
+bind_rows(get_coef(ols[, 1], ols[, 2], rownames(ols), "OLS (naive SE)"),
+          get_coef(lmm[, "Value"], lmm[, "Std.Error"], rownames(lmm), "LMM: random intercept + AR(1)"),
+          gee(gee_ind,  "GEE: independence"),
+          gee(gee_exch, "GEE: exchangeable"),
+          gee(gee_ar1,  "GEE: AR(1)")) |>
+  filter(term %in% c("pct_usg_mean", "pct_usg_dev")) |>
+  mutate(pc = sprintf("%.1f%% (%.1f, %.1f)",
+                      100 * (exp(10 * est) - 1),
+                      100 * (exp(10 * (est - 1.96 * se)) - 1),
+                      100 * (exp(10 * (est + 1.96 * se)) - 1)),
+         term = if_else(term == "pct_usg_dev", "Within-county", "Between-county")) |>
+  select(Model, term, pc) |>
+  pivot_wider(names_from = term, values_from = pc) |>
+  knitr::kable(caption = "% change in asthma ED visit rate per 10 percentage-point increase in days with AQI > 100 (95% CI), by method")
+```
+
+
+# Sensitivity Analyses
+
+```{r table5}
+# refit the main model on a subset; county means recomputed within the subset
+refit = function(d) {
+  d = d |> group_by(county) |>
+    mutate(pct_usg_mean = mean(pct_usg), pct_usg_dev = pct_usg - pct_usg_mean) |>
+    ungroup() |> mutate(year_f = droplevels(year_f))
+  lme(f, random = ~ 1 | county, correlation = corAR1(form = ~ year | county),
+      data = d, method = "REML")
+}
+
+fits = list("Main analysis (all county-years)"                 = fit_ar1,
+            "Excluding county-years with < 300 monitored days" = refit(dat |> filter(days_aqi >= 300)),
+            "Excluding 2020-2021 (COVID)"                      = refit(dat |> filter(!year %in% 2020:2021)))
+
+imap_dfr(fits, \(m, name) {
+  ci = intervals(m, which = "fixed")$fixed[c("pct_usg_mean", "pct_usg_dev"), ]
+  tibble(Analysis = name,
+         `County-years` = m$dims$N,
+         term = c("Between-county", "Within-county"),
+         pc = sprintf("%.1f%% (%.1f, %.1f)", 100 * (exp(10 * ci[, "est."]) - 1),
+                      100 * (exp(10 * ci[, "lower"]) - 1), 100 * (exp(10 * ci[, "upper"]) - 1)))
+}) |>
+  pivot_wider(names_from = term, values_from = pc) |>
+  knitr::kable(caption = "Sensitivity analyses: % change per 10 percentage-point increase in days with AQI > 100 (95% CI)")
+```
+
+
+```{r covid-interaction}
+# does the within-county effect differ in COVID years? (covid main effect is absorbed by year_f)
+fit_int = lme(log_rate ~ pct_usg_mean + pct_usg_dev + pct_usg_dev:covid + year_f,
+              random = ~ 1 | county, correlation = corAR1(form = ~ year | county),
+              data = dat, method = "REML")
+
+b = fixef(fit_int)
+V = vcov(fit_int)
+L = rbind("Within-county, non-COVID years (2016-2019, 2022-2023)" = c(pct_usg_dev = 1, `pct_usg_dev:covid` = 0),
+          "Within-county, COVID years (2020-2021)"                = c(pct_usg_dev = 1, `pct_usg_dev:covid` = 1),
+          "Difference (COVID vs non-COVID)"                       = c(pct_usg_dev = 0, `pct_usg_dev:covid` = 1))
+idx = colnames(L)
+est = drop(L %*% b[idx])
+se  = sqrt(diag(L %*% V[idx, idx] %*% t(L)))
+
+tibble(Effect = rownames(L),
+       Estimate = sprintf("%.1f%% (%.1f, %.1f)", 100 * (exp(10 * est) - 1),
+                          100 * (exp(10 * (est - 1.96 * se)) - 1), 100 * (exp(10 * (est + 1.96 * se)) - 1)),
+       `p-value` = sprintf("%.3f", 2 * pnorm(-abs(est / se)))) |>
+  knitr::kable(caption = "Effect modification by COVID period: % change per 10 percentage-point increase in days with AQI > 100 (95% CI)")
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
