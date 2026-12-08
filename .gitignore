@@ -53,3 +53,7 @@ rsconnect/
 src/*.o
 src/*.so
 src/*.dll
+
+# knitr figure folders and macOS files
+*_files/
+.DS_Store
