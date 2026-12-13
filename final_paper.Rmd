@@ -187,7 +187,7 @@ pv = summary(fit_ar1)$tTable[, "p-value"]
 fixed_rows = tibble(term = rownames(ci), est = ci[, "est."], lo = ci[, "lower"],
                     hi = ci[, "upper"], p = pv[rownames(ci)]) |>
   filter(term != "(Intercept)") |>
-  mutate(scale = if_else(str_detect(term, "pct_usg"), 10, 1),   # exposure: per 10 points
+  mutate(scale = if_else(str_detect(term, "pct_usg"), 10, 1),   
          Parameter = case_when(
            term == "pct_usg_mean" ~ "Between-county: county mean % days AQI > 100 (per 10 points)",
            term == "pct_usg_dev"  ~ "Within-county: deviation from county mean (per 10 points)",
@@ -305,19 +305,91 @@ tibble(Effect = rownames(L),
   knitr::kable(caption = "Effect modification by COVID period: % change per 10 percentage-point increase in days with AQI > 100 (95% CI)")
 ```
 
+# Missing Data
+
+```{r missing}
+# every California county-year 2016-2023: is the outcome / exposure available?
+all_cy = expand_grid(county = unique(asthma$county), year = 2016:2023) |>
+  left_join(asthma |> select(county, year, rate), by = c("county", "year")) |>
+  left_join(aqi |> select(county, year, pct_usg), by = c("county", "year"))
+
+all_cy |>
+  group_by(County = county) |>
+  summarise(`Years with rate` = sum(!is.na(rate)),
+            `Years with AQI`  = sum(!is.na(pct_usg)),
+            `Years analyzed`  = sum(!is.na(rate) & !is.na(pct_usg))) |>
+  filter(`Years analyzed` < 8) |>
+  mutate(Reason = case_when(
+    `Years with AQI` == 0 & `Years with rate` < 8 ~ "No EPA monitor; small counts suppressed by CDPH",
+    `Years with AQI` == 0 ~ "No EPA monitor",
+    `Years with rate` < 8 ~ "AQI in 1 year only; small counts suppressed by CDPH",
+    TRUE ~ "No AQI data in 2022-2023")) |>
+  knitr::kable(caption = "Counties with missing county-years (2016-2023)")
+```
+
+```{r complete-case}
+# available data (main LMM, Napa contributes 6 years) vs complete counties only
+complete_counties = dat |> count(county) |> filter(n == 8) |> pull(county)
+
+fits_mi = list("Available data (main analysis)" = fit_ar1,
+               "Counties with all 8 years only" = refit(dat |> filter(county %in% complete_counties)))
+
+imap_dfr(fits_mi, \(m, name) {
+  ci = intervals(m, which = "fixed")$fixed[c("pct_usg_mean", "pct_usg_dev"), ]
+  tibble(Analysis = name,
+         Counties = m$dims$ngrps[["county"]],
+         `County-years` = m$dims$N,
+         term = c("Between-county", "Within-county"),
+         pc = sprintf("%.1f%% (%.1f, %.1f)", 100 * (exp(10 * ci[, "est."]) - 1),
+                      100 * (exp(10 * ci[, "lower"]) - 1), 100 * (exp(10 * ci[, "upper"]) - 1)))
+}) |>
+  pivot_wider(names_from = term, values_from = pc) |>
+  knitr::kable(caption = "Available-data LMM vs complete-county analysis: % change per 10 percentage-point increase in days with AQI > 100 (95% CI)")
+```
 
 
+# Model Diagnostics
 
+```{r diagnostics, fig.height = 3.5, fig.cap = "Diagnostics for the random intercept + AR(1) model. Left: normalized residuals against fitted values (dashed lines at -3 and 3). Middle: normal QQ plot of normalized residuals. Right: normal QQ plot of county random intercepts."}
+# normalized residuals account for the AR(1) correlation within county
+resid_n = residuals(fit_ar1, type = "normalized")
+re_int  = ranef(fit_ar1)[, 1]
 
+par(mfrow = c(1, 3))
+plot(fitted(fit_ar1), resid_n, xlab = "Fitted log rate", ylab = "Normalized residual",
+     main = "Residuals vs fitted")
+abline(h = c(-3, 0, 3), lty = c(2, 1, 2), col = "grey50")
+qqnorm(resid_n, main = "Residuals"); qqline(resid_n)
+qqnorm(re_int, main = "County random intercepts"); qqline(re_int)
+par(mfrow = c(1, 1))
+```
 
+```{r outliers}
+# county-years with large residuals
+dat |>
+  mutate(resid = resid_n) |>
+  filter(abs(resid) > 3) |>
+  select(county, year, rate, pct_usg, resid) |>
+  knitr::kable(digits = 2, caption = "County-years with |normalized residual| > 3")
+```
 
+# Between- vs Within-County Effect
 
+```{r between-within}
+# H0: between-county effect = within-county effect (Wald test)
+b_main = fixef(fit_ar1)
+V_main = vcov(fit_ar1)
+d_bw  = b_main["pct_usg_mean"] - b_main["pct_usg_dev"]
+se_bw = sqrt(V_main["pct_usg_mean", "pct_usg_mean"] + V_main["pct_usg_dev", "pct_usg_dev"] -
+             2 * V_main["pct_usg_mean", "pct_usg_dev"])
 
+tibble(Difference = unname(d_bw), SE = se_bw, z = unname(d_bw / se_bw),
+       `p-value` = 2 * pnorm(-abs(unname(d_bw / se_bw)))) |>
+  knitr::kable(digits = 4, caption = "Test of equal between- and within-county effects (log scale, per 1 percentage point)")
+```
 
+# Session Info
 
-
-
-
-
-
-
+```{r session-info}
+sessionInfo()
+```
